@@ -8,9 +8,9 @@ A lightweight Google Sheets script that synchronizes bank transactions directly 
 
 - **Personal Access Token (PAT) Authentication**: Zero developer apps, zero redirect URI whitelists, and no Google OAuth session conflicts.
 - **Family & Multi-Sheet Friendly**: Anyone in your family can duplicate the spreadsheet, enter their own YNAB token once in the sidebar, and start syncing immediately. Tokens are stored in private Google `UserProperties`.
-- **Formula-Driven Friendly**: Safely handles formula-populated sheets (e.g. `=FILTER(...)` or `=ARRAYFORMULA(...)` referencing raw bank CSV exports). Status columns are refreshed idempotently on every sync.
+- **Formula-Driven Friendly**: Safely handles formula-populated sheets (e.g. `=FILTER(...)` or `=ARRAYFORMULA(...)` referencing raw bank CSV exports), including a formula-computed `YNAB Import ID` column that is never overwritten or cleared by the script.
 - **Timezone-Safe ISO Dates**: Preserves the exact spreadsheet calendar date using the sheet's configured timezone and displayed cell values, eliminating 1-day timezone shifts.
-- **Deterministic Deduplication**: Generates official YNAB `import_id` values (`YNAB:[milliunits]:[date]:[occurrence]`) to protect against duplicate uploads.
+- **Sheet-Computed Deduplication**: Reads `import_id` values directly from the sheet's `YNAB Import ID` formula column to protect against duplicate uploads in YNAB.
 - **Milliunit Conversion**: Automatically converts human-readable decimals (e.g. `42.13`) into YNAB integer milliunits (`-42130`).
 - **Tab-to-Account Binding**: Links each sheet tab independently to any YNAB Budget and Account via Google Sheets Developer Metadata.
 - **Live Account Anchor**: The sidebar displays a real-time receipt card of the most recent YNAB record to provide a visual checkpoint before uploading.
@@ -19,7 +19,7 @@ A lightweight Google Sheets script that synchronizes bank transactions directly 
 
 ## Sheet Column Format
 
-The target sheet requires the following headers in row 1 (order independent for columns 1–5, directly entered or formula-generated):
+The target sheet requires the following headers in row 1 (order independent for input columns, directly entered or formula-generated):
 
 | Header | Type | Format Example | Description |
 | :--- | :--- | :--- | :--- |
@@ -28,19 +28,19 @@ The target sheet requires the following headers in row 1 (order independent for 
 | `Memo` | String (Optional) | `Groceries` | Notes or bank description |
 | `Outflow` | Number | `43.00` or `0` | Outflow expense amount (**numeric only**) |
 | `Inflow` | Number | `1250.00` or `0` | Inflow deposit amount (**numeric only**) |
-| `YNAB Import ID` | Managed | `YNAB:-43000:2026-10-11:1` | Auto-inserted between Inflow and YNAB Status (width: 200px) |
+| `YNAB Import ID` | String (Formula) | `YNAB:-43000:2026-10-11:1` | Computed by sheet formula (max 36 chars); read-only for the script |
 | `YNAB Status` | Managed | `Uploaded`, `Duplicate`, `Skipped` | Auto-created, semantic color badges (blank before upload) |
 | `YNAB ID` | Managed | `45f6a9e2-...` | Auto-created, monospace 9pt (populated for newly uploaded records) |
 
 > [!NOTE]
-> If managed columns (`YNAB Import ID`, `YNAB Status`, `YNAB ID`) are not present in row 1, the script creates, arranges, and formats them automatically on first run.
+> If managed columns (`YNAB Status`, `YNAB ID`) are not present in row 1, the script creates and formats them automatically on upload or reset. `YNAB Import ID` is owned by your sheet formula and is never modified or cleared.
 
 ### Status Badge Legend
 
 - 🟢 **`Uploaded`**: Successfully posted to YNAB with its newly assigned YNAB UUID.
 - 🔴 **`Duplicate`**: YNAB recognized an existing transaction with this `YNAB Import ID` and skipped it.
-- 🟡 **`Skipped`**: Row has 0.00 amount or missing required fields.
-- *(Blank)*: Freshly generated Import ID; ready for upload.
+- 🟡 **`Skipped`**: Row has 0.00 amount or a blank `YNAB Import ID`.
+- *(Blank)*: Pending upload.
 
 ---
 
@@ -61,10 +61,10 @@ The target sheet requires the following headers in row 1 (order independent for 
 
 ## Daily Usage Workflow
 
-1. Paste or populate your bank transactions in the sheet (direct entry or formulas like `=FILTER(...)`).
+1. Paste or populate your bank transactions in the sheet (direct entry or formulas like `=FILTER(...)`), with `YNAB Import ID` computed by your sheet formula.
 2. In the sidebar, click **Upload Transactions**:
-   - Deterministic `YNAB Import ID`s are freshly regenerated for all rows.
-   - All transactions are uploaded to YNAB.
+   - Formula-computed `YNAB Import ID` values are read and validated (zero-amount or blank-ID rows are marked `Skipped`).
+   - All valid transactions are uploaded to YNAB.
    - New records receive status **`Uploaded`** and their new YNAB UUID.
    - Existing records receive status **`Duplicate`**.
    - The "Most Recent YNAB Record" card in the sidebar immediately refreshes to show the latest state.
@@ -73,9 +73,8 @@ The target sheet requires the following headers in row 1 (order independent for 
 
 You can also run actions directly from the Google Sheets menu (**YNAB Sync**):
 - **Open Sidebar**: Launches the interactive control panel.
-- **Upload Transactions**: Regenerates Import IDs and uploads all rows.
-- **Generate Import IDs**: Generates or refreshes Import IDs on the sheet without uploading.
-- **Reset Status Columns**: Clears `YNAB Import ID`, `YNAB Status`, and `YNAB ID` columns.
+- **Upload Transactions**: Validates formula-computed Import IDs and uploads all eligible rows.
+- **Reset Status Columns**: Clears `YNAB Status` and `YNAB ID` columns while preserving `YNAB Import ID` formulas.
 - **Log Out from YNAB**: Disconnects your account and removes stored token from private `UserProperties`.
 
 ---
@@ -110,7 +109,6 @@ To deploy updates to a sheet's bound script from this repository:
 ## Security Architecture
 
 - **Private Storage**: Tokens are stored exclusively in `UserProperties` (isolated per Google user account).
-- **Masked Credentials**: The sidebar only displays masked representations of tokens (`••••••••1234`).
 - **XSS & Injection Protection**: User and API inputs are escaped with strict entity encoding, and dropdown options are instantiated via safe DOM manipulation.
 - **Minimal Scopes**: The script requests only the minimal necessary Google OAuth scopes: `spreadsheets.currentonly`, `script.external_request`, and `script.container.ui`.
 

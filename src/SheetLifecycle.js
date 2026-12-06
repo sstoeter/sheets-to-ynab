@@ -14,10 +14,9 @@ var SheetLifecycle = (function() {
   var COL_ID = 'YNAB ID';
 
   /**
-   * Scans row 1 of the sheet to map required column headers to 1-based column indexes.
-   * Ensures managed columns (YNAB Import ID, YNAB Status, YNAB ID) are present in proper order.
+   * Reads row 1 headers into a map of header name -> 1-based column index without mutating the sheet.
    */
-  function detectHeaders(sheet) {
+  function getHeaderMap(sheet) {
     var lastCol = Math.max(sheet.getLastColumn(), 1);
     var headerRowValues = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
     var map = {};
@@ -29,8 +28,18 @@ var SheetLifecycle = (function() {
       }
     }
 
-    // Validate required input headers (can be directly entered or formula-generated)
-    var requiredInputs = [COL_DATE, COL_PAYEE, COL_OUTFLOW, COL_INFLOW];
+    return map;
+  }
+
+  /**
+   * Scans row 1 of the sheet to map required column headers to 1-based column indexes.
+   * Ensures managed columns (YNAB Status, YNAB ID) are present while preserving user/formula columns.
+   */
+  function detectHeaders(sheet) {
+    var map = getHeaderMap(sheet);
+
+    // Validate required input headers (directly entered or formula-generated, including YNAB Import ID)
+    var requiredInputs = [COL_DATE, COL_PAYEE, COL_OUTFLOW, COL_INFLOW, COL_IMPORT_ID];
     for (var i = 0; i < requiredInputs.length; i++) {
       if (!map[requiredInputs[i]]) {
         throw new Error('Required column "' + requiredInputs[i] + '" not found in sheet row 1.');
@@ -39,34 +48,7 @@ var SheetLifecycle = (function() {
 
     var needsFormatting = false;
 
-    // 1. Auto-insert YNAB Import ID if missing
-    if (!map[COL_IMPORT_ID]) {
-      if (map[COL_STATUS]) {
-        // Insert right before YNAB Status to keep: ... Inflow | YNAB Import ID | YNAB Status | YNAB ID
-        var statusCol = map[COL_STATUS];
-        sheet.insertColumnBefore(statusCol);
-        sheet.getRange(1, statusCol).setValue(COL_IMPORT_ID);
-        sheet.setColumnWidth(statusCol, 200);
-      } else {
-        var nextColImport = sheet.getLastColumn() + 1;
-        sheet.getRange(1, nextColImport).setValue(COL_IMPORT_ID);
-        sheet.setColumnWidth(nextColImport, 200);
-      }
-      needsFormatting = true;
-    }
-
-    // Re-scan header row after possible column insertion
-    lastCol = Math.max(sheet.getLastColumn(), 1);
-    headerRowValues = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
-    map = {};
-    for (var c2 = 0; c2 < headerRowValues.length; c2++) {
-      var val2 = String(headerRowValues[c2]).trim();
-      if (val2) {
-        map[val2] = c2 + 1;
-      }
-    }
-
-    // 2. Auto-insert YNAB Status if missing
+    // 1. Auto-insert YNAB Status if missing
     if (!map[COL_STATUS]) {
       var nextColStatus = sheet.getLastColumn() + 1;
       sheet.getRange(1, nextColStatus).setValue(COL_STATUS);
@@ -74,7 +56,7 @@ var SheetLifecycle = (function() {
       needsFormatting = true;
     }
 
-    // 3. Auto-insert YNAB ID if missing
+    // 2. Auto-insert YNAB ID if missing
     if (!map[COL_ID]) {
       var nextColId = sheet.getLastColumn() + 1;
       sheet.getRange(1, nextColId).setValue(COL_ID);
@@ -82,10 +64,11 @@ var SheetLifecycle = (function() {
       needsFormatting = true;
     }
 
-    // Check if initial formatting was applied
+    // Check if initial formatting was applied or legacy Import ID column still needs migration
     if (!needsFormatting) {
-      var note = sheet.getRange(1, map[COL_IMPORT_ID]).getNote();
-      if (!note) {
+      var statusNote = sheet.getRange(1, map[COL_STATUS]).getNote();
+      var importIdNote = sheet.getRange(1, map[COL_IMPORT_ID]).getNote();
+      if (!statusNote || (importIdNote && importIdNote.indexOf('Managed by YNAB Sync.') === 0)) {
         needsFormatting = true;
       }
     }
@@ -180,23 +163,92 @@ var SheetLifecycle = (function() {
   }
 
   /**
-   * Clears the YNAB Import ID, YNAB Status, and YNAB ID columns for all data rows (row 2 downward).
-   * Ensures that dynamic changes in formula-driven data don't misalign with cached values.
+   * Clears the managed status columns (YNAB Status and YNAB ID) for all data rows (row 2 downward).
+   * Preserves user/formula-owned columns including YNAB Import ID.
    */
   function clearStatusColumns(sheet, headerMap) {
     var lastRow = sheet.getLastRow();
     if (lastRow <= 1) return;
 
     var numRows = lastRow - 1;
-    if (headerMap[COL_IMPORT_ID]) {
-      sheet.getRange(2, headerMap[COL_IMPORT_ID], numRows, 1).clearContent();
-    }
     if (headerMap[COL_STATUS]) {
       sheet.getRange(2, headerMap[COL_STATUS], numRows, 1).clearContent();
     }
     if (headerMap[COL_ID]) {
       sheet.getRange(2, headerMap[COL_ID], numRows, 1).clearContent();
     }
+  }
+
+  /**
+   * Returns true if a row contains transaction data in any core input column
+   * (Date, Payee, or a non-zero Outflow/Inflow). Ignores blank rows that only
+   * contain formulas evaluating to empty strings (e.g. ARRAYFORMULA/MAP in YNAB Import ID).
+   */
+  function isTransactionRow(rawDate, rawPayee, rawOutflow, rawInflow) {
+    if (rawDate !== '' && rawDate !== null && rawDate !== undefined) {
+      if (Object.prototype.toString.call(rawDate) === '[object Date]') {
+        if (!isNaN(rawDate.getTime())) return true;
+      } else if (String(rawDate).trim() !== '') {
+        return true;
+      }
+    }
+    if (rawPayee !== '' && rawPayee !== null && rawPayee !== undefined && String(rawPayee).trim() !== '') {
+      return true;
+    }
+    if (parseAmount(rawOutflow) !== 0 || parseAmount(rawInflow) !== 0) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Calculates quick transaction stats for non-blank transaction rows without mutating the sheet.
+   */
+  function getSheetStats(sheet) {
+    var stats = { total: 0, pending: 0, uploaded: 0, duplicate: 0, skipped: 0 };
+    var lastRow = sheet.getLastRow();
+    if (lastRow <= 1) return stats;
+
+    var headerMap = getHeaderMap(sheet);
+    var dateCol = headerMap[COL_DATE] || 0;
+    var payeeCol = headerMap[COL_PAYEE] || 0;
+    var outflowCol = headerMap[COL_OUTFLOW] || 0;
+    var inflowCol = headerMap[COL_INFLOW] || 0;
+    var statusCol = headerMap[COL_STATUS] || 0;
+
+    if (!dateCol && !payeeCol && !outflowCol && !inflowCol) {
+      return stats;
+    }
+
+    var maxCol = Math.max(dateCol, payeeCol, outflowCol, inflowCol, statusCol);
+    var numRows = lastRow - 1;
+    var values = sheet.getRange(2, 1, numRows, maxCol).getValues();
+
+    for (var i = 0; i < numRows; i++) {
+      var row = values[i];
+      var rawDate = dateCol ? row[dateCol - 1] : '';
+      var rawPayee = payeeCol ? row[payeeCol - 1] : '';
+      var rawOutflow = outflowCol ? row[outflowCol - 1] : '';
+      var rawInflow = inflowCol ? row[inflowCol - 1] : '';
+
+      if (!isTransactionRow(rawDate, rawPayee, rawOutflow, rawInflow)) {
+        continue;
+      }
+
+      stats.total++;
+      var stVal = statusCol ? String(row[statusCol - 1] || '').trim() : '';
+      if (stVal === 'Uploaded') {
+        stats.uploaded++;
+      } else if (stVal === 'Duplicate') {
+        stats.duplicate++;
+      } else if (stVal === 'Skipped') {
+        stats.skipped++;
+      } else {
+        stats.pending++;
+      }
+    }
+
+    return stats;
   }
 
   /**
@@ -209,24 +261,51 @@ var SheetLifecycle = (function() {
 
     var lastCol = sheet.getLastColumn();
     var values = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
-    var displayValues = sheet.getRange(2, 1, lastRow - 1, lastCol).getDisplayValues();
+
+    var dateCol = headerMap[COL_DATE];
+    var payeeCol = headerMap[COL_PAYEE];
+    var memoCol = headerMap[COL_MEMO] || 0;
+    var outflowCol = headerMap[COL_OUTFLOW];
+    var inflowCol = headerMap[COL_INFLOW];
+    var importIdCol = headerMap[COL_IMPORT_ID] || 0;
+    var statusCol = headerMap[COL_STATUS] || 0;
+    var idCol = headerMap[COL_ID] || 0;
+
+    // Trim trailing formula-blank rows before fetching display values
+    var effectiveRowCount = 0;
+    for (var tail = values.length - 1; tail >= 0; tail--) {
+      var tailRow = values[tail];
+      if (isTransactionRow(tailRow[dateCol - 1], tailRow[payeeCol - 1], tailRow[outflowCol - 1], tailRow[inflowCol - 1])) {
+        effectiveRowCount = tail + 1;
+        break;
+      }
+    }
+    if (effectiveRowCount === 0) return [];
+
+    // Fetch display values only for the Date column across active rows
+    var dateDisplayValues = sheet.getRange(2, dateCol, effectiveRowCount, 1).getDisplayValues();
     var transactions = [];
     var sheetTz = sheet.getParent().getSpreadsheetTimeZone() || 'UTC';
 
-    for (var i = 0; i < values.length; i++) {
+    for (var i = 0; i < effectiveRowCount; i++) {
       var rowNum = i + 2; // 1-based sheet row number
       var row = values[i];
-      var displayRow = displayValues[i];
 
-      var rawDate = row[headerMap[COL_DATE] - 1];
-      var displayDate = displayRow ? String(displayRow[headerMap[COL_DATE] - 1] || '').trim() : '';
-      var rawPayee = row[headerMap[COL_PAYEE] - 1];
-      var rawMemo = headerMap[COL_MEMO] ? row[headerMap[COL_MEMO] - 1] : '';
-      var rawOutflow = row[headerMap[COL_OUTFLOW] - 1];
-      var rawInflow = row[headerMap[COL_INFLOW] - 1];
-      var currentImportId = headerMap[COL_IMPORT_ID] ? row[headerMap[COL_IMPORT_ID] - 1] : '';
-      var currentStatus = headerMap[COL_STATUS] ? row[headerMap[COL_STATUS] - 1] : '';
-      var currentId = headerMap[COL_ID] ? row[headerMap[COL_ID] - 1] : '';
+      var rawDate = row[dateCol - 1];
+      var rawPayee = row[payeeCol - 1];
+      var rawOutflow = row[outflowCol - 1];
+      var rawInflow = row[inflowCol - 1];
+
+      // Skip blank rows
+      if (!isTransactionRow(rawDate, rawPayee, rawOutflow, rawInflow)) {
+        continue;
+      }
+
+      var displayDate = String(dateDisplayValues[i][0] || '').trim();
+      var rawMemo = memoCol ? row[memoCol - 1] : '';
+      var currentImportId = importIdCol ? row[importIdCol - 1] : '';
+      var currentStatus = statusCol ? row[statusCol - 1] : '';
+      var currentId = idCol ? row[idCol - 1] : '';
 
       // Prioritize display value if it already represents a strict ISO date (YYYY-MM-DD)
       var isoDate = '';
@@ -239,11 +318,6 @@ var SheetLifecycle = (function() {
       }
       var payee = String(rawPayee || '').trim();
       var memo = String(rawMemo || '').trim();
-
-      // Skip blank rows
-      if (!isoDate && !payee && !rawOutflow && !rawInflow) {
-        continue;
-      }
 
       if (!isoDate) {
         throw new Error('Row ' + rowNum + ' has an invalid Date format. ISO 8601 (YYYY-MM-DD) is required.');
@@ -273,9 +347,10 @@ var SheetLifecycle = (function() {
   }
 
   /**
-   * Batch updates YNAB Import ID, YNAB Status, and YNAB ID for specific rows in the sheet.
+   * Batch updates YNAB Status and YNAB ID for specific rows in the sheet.
+   * Never writes to YNAB Import ID so sheet formulas remain intact.
    * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet
-   * @param {Array<Object>} updates Array of { rowNum, importId, status, ynabId }
+   * @param {Array<Object>} updates Array of { rowNum, status, ynabId }
    * @param {Object} headerMap
    */
   function updateRowStatuses(sheet, updates, headerMap) {
@@ -284,16 +359,22 @@ var SheetLifecycle = (function() {
     var lastRow = sheet.getLastRow();
     if (lastRow <= 1) return;
 
-    var importIdCol = headerMap[COL_IMPORT_ID];
+    var maxUpdateRow = 0;
+    for (var u = 0; u < updates.length; u++) {
+      if (updates[u].rowNum > maxUpdateRow) {
+        maxUpdateRow = updates[u].rowNum;
+      }
+    }
+    var targetLastRow = Math.min(maxUpdateRow, lastRow);
+    if (targetLastRow <= 1) return;
+
     var statusCol = headerMap[COL_STATUS];
     var idCol = headerMap[COL_ID];
 
-    var numRows = lastRow - 1;
-    var importIdRange = importIdCol ? sheet.getRange(2, importIdCol, numRows, 1) : null;
+    var numRows = targetLastRow - 1;
     var statusRange = statusCol ? sheet.getRange(2, statusCol, numRows, 1) : null;
     var idRange = idCol ? sheet.getRange(2, idCol, numRows, 1) : null;
 
-    var importIdValues = importIdRange ? importIdRange.getValues() : null;
     var statusValues = statusRange ? statusRange.getValues() : null;
     var idValues = idRange ? idRange.getValues() : null;
 
@@ -301,9 +382,6 @@ var SheetLifecycle = (function() {
       var item = updates[i];
       var idx = item.rowNum - 2;
       if (idx >= 0 && idx < numRows) {
-        if (item.importId !== undefined && importIdValues) {
-          importIdValues[idx][0] = item.importId;
-        }
         if (item.status !== undefined && statusValues) {
           statusValues[idx][0] = item.status;
         }
@@ -313,41 +391,40 @@ var SheetLifecycle = (function() {
       }
     }
 
-    if (importIdRange) importIdRange.setValues(importIdValues);
     if (statusRange) statusRange.setValues(statusValues);
     if (idRange) idRange.setValues(idValues);
   }
 
   /**
    * Applies visual formatting, conditional formatting rules, and warning protections
-   * to the managed columns (YNAB Import ID, YNAB Status, YNAB ID).
+   * to the managed columns (YNAB Status, YNAB ID).
    */
   function formatManagedColumns(sheet, headerMap) {
     if (!sheet || !headerMap) return;
 
-    var importIdCol = headerMap[COL_IMPORT_ID];
     var statusCol = headerMap[COL_STATUS];
     var idCol = headerMap[COL_ID];
-    if (!importIdCol || !statusCol || !idCol) return;
+    if (!statusCol || !idCol) return;
 
     var maxRows = sheet.getMaxRows();
 
-    // 1. Header Styling & Column Sizing
-    sheet.setColumnWidth(importIdCol, 200);
+    // Migration cleanup: remove stale add-on note on YNAB Import ID if present
+    var importIdCol = headerMap[COL_IMPORT_ID];
+    if (importIdCol) {
+      var headerImportId = sheet.getRange(1, importIdCol);
+      var importIdNote = headerImportId.getNote();
+      if (importIdNote && importIdNote.indexOf('Managed by YNAB Sync.') === 0) {
+        headerImportId.clearNote();
+      }
+    }
 
-    var headerImportId = sheet.getRange(1, importIdCol);
-    headerImportId.setFontWeight('bold')
-      .setBackground('#E8EAED')
-      .setFontColor('#202124')
-      .setHorizontalAlignment('center')
-      .setNote('Managed by YNAB Sync.\nDeterministic deduplication ID: YNAB:[milliunits]:[YYYY-MM-DD]:[occurrence].');
-
+    // 1. Header Styling
     var headerStatus = sheet.getRange(1, statusCol);
     headerStatus.setFontWeight('bold')
       .setBackground('#E8EAED')
       .setFontColor('#202124')
       .setHorizontalAlignment('center')
-      .setNote('Managed by YNAB Sync.\nIndicates sync status (Uploaded, Duplicate).');
+      .setNote('Managed by YNAB Sync.\nIndicates sync status (Uploaded, Duplicate, Skipped).');
 
     var headerId = sheet.getRange(1, idCol);
     headerId.setFontWeight('bold')
@@ -359,14 +436,6 @@ var SheetLifecycle = (function() {
     // 2. Data Rows Styling
     if (maxRows > 1) {
       var numDataRows = maxRows - 1;
-
-      // Import ID column data range: subtle background, monospace font, 9pt, centered
-      var importIdDataRange = sheet.getRange(2, importIdCol, numDataRows, 1);
-      importIdDataRange.setBackground('#F8F9FA')
-        .setFontFamily('Roboto Mono')
-        .setFontSize(9)
-        .setFontColor('#5F6368')
-        .setHorizontalAlignment('center');
 
       // Status column data range: subtle background, centered
       var statusDataRange = sheet.getRange(2, statusCol, numDataRows, 1);
@@ -424,29 +493,49 @@ var SheetLifecycle = (function() {
         // Safe fallback if conditional formatting cannot be applied in current auth context
       }
 
-      // 4. Soft Edit Warning Protection
+      // 4. Soft Edit Warning Protection (YNAB Status & YNAB ID only)
       try {
         var protections = sheet.getProtections(SpreadsheetApp.ProtectionType.RANGE);
-        var hasWarningProtection = false;
         var desc = 'YNAB Sync Managed Columns';
+        var existingManagedProtections = [];
 
         for (var p = 0; p < protections.length; p++) {
           if (protections[p].getDescription() === desc) {
-            hasWarningProtection = true;
-            break;
+            existingManagedProtections.push(protections[p]);
           }
         }
 
-        if (!hasWarningProtection) {
-          var cols = [importIdCol, statusCol, idCol].sort(function(a, b) { return a - b; });
-          var rangesToProtect = [];
-          if (cols[2] - cols[0] === 2) {
-            // Contiguous 3 columns
-            rangesToProtect.push(sheet.getRange(1, cols[0], maxRows, 3));
-          } else {
-            for (var cIdx = 0; cIdx < cols.length; cIdx++) {
-              rangesToProtect.push(sheet.getRange(1, cols[cIdx], maxRows, 1));
+        // Check if existing protections already cover only [statusCol, idCol]
+        var needsProtectionUpdate = existingManagedProtections.length === 0;
+        if (!needsProtectionUpdate) {
+          var protectedCols = {};
+          for (var ep = 0; ep < existingManagedProtections.length; ep++) {
+            var pRange = existingManagedProtections[ep].getRange();
+            var startCol = pRange.getColumn();
+            var numCols = pRange.getNumColumns();
+            for (var k = 0; k < numCols; k++) {
+              protectedCols[startCol + k] = true;
             }
+          }
+          if (Object.keys(protectedCols).length !== 2 || !protectedCols[statusCol] || !protectedCols[idCol]) {
+            needsProtectionUpdate = true;
+          }
+        }
+
+        if (needsProtectionUpdate) {
+          // Remove stale protection (e.g. legacy 3-column protection covering YNAB Import ID)
+          for (var rem = 0; rem < existingManagedProtections.length; rem++) {
+            existingManagedProtections[rem].remove();
+          }
+
+          var cols = [statusCol, idCol].sort(function(a, b) { return a - b; });
+          var rangesToProtect = [];
+          if (cols[1] - cols[0] === 1) {
+            // Contiguous 2 columns
+            rangesToProtect.push(sheet.getRange(1, cols[0], maxRows, 2));
+          } else {
+            rangesToProtect.push(sheet.getRange(1, cols[0], maxRows, 1));
+            rangesToProtect.push(sheet.getRange(1, cols[1], maxRows, 1));
           }
 
           for (var r = 0; r < rangesToProtect.length; r++) {
@@ -461,6 +550,8 @@ var SheetLifecycle = (function() {
   }
 
   return {
+    getHeaderMap: getHeaderMap,
+    getSheetStats: getSheetStats,
     detectHeaders: detectHeaders,
     formatIsoDate: formatIsoDate,
     clearStatusColumns: clearStatusColumns,

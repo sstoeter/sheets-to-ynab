@@ -12,7 +12,6 @@ function onOpen(e) {
     .addItem('Open Sidebar', 'showSidebar')
     .addSeparator()
     .addItem('Upload Transactions', 'menuUploadTransactions')
-    .addItem('Generate Import IDs', 'menuGenerateImportIds')
     .addItem('Reset Status Columns', 'menuResetStatus')
     .addSeparator()
     .addItem('Log Out from YNAB', 'menuLogOut')
@@ -27,21 +26,6 @@ function showSidebar() {
     .setTitle('YNAB Sync')
     .setWidth(340);
   SpreadsheetApp.getUi().showSidebar(html);
-}
-
-/**
- * Menu action: Generate Import IDs
- */
-function menuGenerateImportIds() {
-  try {
-    var result = apiGenerateImportIds();
-    SpreadsheetApp.getActiveSpreadsheet().toast(
-      'Generated ' + result.generatedCount + ' Import IDs (Total rows: ' + result.total + ').',
-      'YNAB Sync'
-    );
-  } catch (err) {
-    SpreadsheetApp.getUi().alert('Import ID Error: ' + err.message);
-  }
 }
 
 /**
@@ -65,7 +49,7 @@ function menuUploadTransactions() {
 function menuResetStatus() {
   try {
     apiResetStatus();
-    SpreadsheetApp.getActiveSpreadsheet().toast('Managed columns reset.', 'YNAB Reset');
+    SpreadsheetApp.getActiveSpreadsheet().toast('Status columns reset.', 'YNAB Reset');
   } catch (err) {
     SpreadsheetApp.getUi().alert('Error: ' + err.message);
   }
@@ -92,44 +76,14 @@ function menuLogOut() {
    ========================================================================== */
 
 /**
- * Calculates quick transaction stats by reading managed column values.
+ * Calculates quick transaction stats for non-blank rows without mutating the sheet.
  */
 function getQuickSheetStats(sheet) {
-  var stats = { total: 0, pending: 0, uploaded: 0, duplicate: 0, withImportId: 0 };
-  var lastRow = sheet.getLastRow();
-  if (lastRow <= 1) return stats;
-
-  stats.total = lastRow - 1;
   try {
-    var headerMap = SheetLifecycle.detectHeaders(sheet);
-    var importIdCol = headerMap['YNAB Import ID'];
-    var statusCol = headerMap['YNAB Status'];
-
-    if (statusCol) {
-      var numRows = lastRow - 1;
-      var statusVals = sheet.getRange(2, statusCol, numRows, 1).getValues();
-      var importIdVals = importIdCol ? sheet.getRange(2, importIdCol, numRows, 1).getValues() : null;
-
-      for (var i = 0; i < numRows; i++) {
-        var stVal = String(statusVals[i][0] || '').trim();
-        var impVal = importIdVals ? String(importIdVals[i][0] || '').trim() : '';
-
-        if (impVal) stats.withImportId++;
-        if (stVal === 'Uploaded') {
-          stats.uploaded++;
-        } else if (stVal === 'Duplicate') {
-          stats.duplicate++;
-        } else {
-          stats.pending++;
-        }
-      }
-    } else {
-      stats.pending = stats.total;
-    }
+    return SheetLifecycle.getSheetStats(sheet);
   } catch (e) {
-    stats.pending = stats.total;
+    return { total: 0, pending: 0, uploaded: 0, duplicate: 0, skipped: 0 };
   }
-  return stats;
 }
 
 /**
@@ -146,6 +100,7 @@ function apiCheckActiveSheet(clientSheetName) {
 
   return {
     changed: true,
+    isAuthorized: AuthManager.isAuthorized(),
     activeSheetName: activeName,
     linkedAccount: MetadataManager.getLinkedAccount(sheet),
     stats: getQuickSheetStats(sheet)
@@ -159,14 +114,12 @@ function apiGetState() {
   var sheet = SpreadsheetApp.getActiveSheet();
   var sheetName = sheet ? sheet.getName() : 'Unknown';
   var isAuth = AuthManager.isAuthorized();
-  var maskedToken = AuthManager.getMaskedToken();
 
   var linked = sheet ? MetadataManager.getLinkedAccount(sheet) : null;
-  var stats = sheet ? getQuickSheetStats(sheet) : { total: 0, withImportId: 0, uploaded: 0, duplicate: 0, ready: 0 };
+  var stats = sheet ? getQuickSheetStats(sheet) : { total: 0, pending: 0, uploaded: 0, duplicate: 0, skipped: 0 };
 
   return {
     isAuthorized: isAuth,
-    maskedToken: maskedToken,
     activeSheetName: sheetName,
     linkedAccount: linked,
     stats: stats
@@ -221,40 +174,7 @@ function apiUnlinkActiveSheet() {
 }
 
 /**
- * Generates deterministic YNAB Import IDs on the active sheet.
- */
-function apiGenerateImportIds() {
-  var sheet = SpreadsheetApp.getActiveSheet();
-  if (!sheet) throw new Error('No active sheet.');
-
-  var linked = MetadataManager.getLinkedAccount(sheet);
-  if (!linked) {
-    throw new Error('This sheet tab is not linked to any YNAB account. Please link an account first.');
-  }
-
-  var headerMap = SheetLifecycle.detectHeaders(sheet);
-
-  // Read transactions from sheet
-  var sheetTxs = SheetLifecycle.readTransactions(sheet, headerMap);
-  if (sheetTxs.length === 0) {
-    return { generatedCount: 0, total: 0 };
-  }
-
-  // Generate deterministic Import IDs
-  var result = Uploader.generateSheetImportIds(sheetTxs);
-
-  // Batch update sheet rows
-  SheetLifecycle.updateRowStatuses(sheet, result.updates, headerMap);
-
-  return {
-    generatedCount: result.generatedCount,
-    total: sheetTxs.length
-  };
-}
-
-/**
- * Uploads all transaction rows on the active sheet to YNAB.
- * Ensures deterministic YNAB Import IDs are generated and written to the sheet first.
+ * Uploads all transaction rows on the active sheet to YNAB using formula-computed YNAB Import IDs.
  */
 function apiUploadTransactions() {
   var sheet = SpreadsheetApp.getActiveSheet();
@@ -272,18 +192,10 @@ function apiUploadTransactions() {
     return { uploadedCount: 0, duplicateCount: 0, total: 0 };
   }
 
-  // 1. Ensure deterministic Import IDs are generated and written to the sheet first
-  var idResult = Uploader.generateSheetImportIds(sheetTxs);
-  if (idResult.updates.length > 0) {
-    SheetLifecycle.updateRowStatuses(sheet, idResult.updates, headerMap);
-    // Re-read transactions to ensure in-memory array has fresh Import IDs
-    sheetTxs = SheetLifecycle.readTransactions(sheet, headerMap);
-  }
-
-  // 2. Dispatch upload to YNAB
+  // 1. Dispatch upload to YNAB using sheet-computed Import IDs
   var uploadResult = Uploader.uploadAllTransactions(linked.budgetId, linked.accountId, sheetTxs);
 
-  // 3. Batch update row statuses (Uploaded with YNAB ID, or Duplicate)
+  // 2. Batch update row statuses (Uploaded with YNAB ID, Duplicate, or Skipped)
   if (uploadResult.updates.length > 0) {
     SheetLifecycle.updateRowStatuses(sheet, uploadResult.updates, headerMap);
   }
@@ -309,7 +221,8 @@ function apiGetLatestTransaction() {
 }
 
 /**
- * Resets managed columns (YNAB Import ID, YNAB Status, YNAB ID) on the active sheet.
+ * Resets managed status columns (YNAB Status, YNAB ID) on the active sheet.
+ * Preserves user/formula-owned columns including YNAB Import ID.
  */
 function apiResetStatus() {
   var sheet = SpreadsheetApp.getActiveSheet();

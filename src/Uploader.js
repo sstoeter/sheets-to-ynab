@@ -1,69 +1,15 @@
 /**
  * Uploader.js
- * Builds deterministic YNAB import IDs, batches transactions, and uploads to YNAB.
+ * Validates formula-provided YNAB import IDs, batches transactions, and uploads to YNAB.
  */
 
 var Uploader = (function() {
-  /**
-   * Generates a deterministic import_id following the official YNAB format:
-   * "YNAB:[amount]:[date]:[occurrence]" (max 36 chars).
-   */
-  function generateImportId(amountMilliunits, isoDate, occurrence) {
-    var rawId = 'YNAB:' + amountMilliunits + ':' + isoDate + ':' + occurrence;
-    return rawId.substring(0, 36);
-  }
+  var FORMULA_ERROR_REGEX = /^#(REF!|N\/A|VALUE!|NAME\?|DIV\/0!|NUM!|ERROR!|NULL!)$/i;
+  var MAX_IMPORT_ID_LENGTH = 36;
 
   /**
-   * Generates deterministic YNAB Import IDs for all transactions in the sheet.
-   *
-   * @param {Array<Object>} sheetTransactions
-   * @return {Object} {
-   *   generatedCount: number,
-   *   updates: Array<{ rowNum, importId, status, ynabId }>
-   * }
-   */
-  function generateSheetImportIds(sheetTransactions) {
-    var occurrenceTracker = {};
-    var updates = [];
-    var generatedCount = 0;
-
-    for (var i = 0; i < sheetTransactions.length; i++) {
-      var tx = sheetTransactions[i];
-
-      // Skip zero-amount transactions
-      if (tx.milliunits === 0) {
-        updates.push({
-          rowNum: tx.rowNum,
-          importId: '',
-          status: 'Skipped',
-          ynabId: ''
-        });
-        continue;
-      }
-
-      var occKey = tx.milliunits + ':' + tx.date;
-      occurrenceTracker[occKey] = (occurrenceTracker[occKey] || 0) + 1;
-      var occurrenceIndex = occurrenceTracker[occKey];
-
-      var importId = generateImportId(tx.milliunits, tx.date, occurrenceIndex);
-      generatedCount++;
-
-      updates.push({
-        rowNum: tx.rowNum,
-        importId: importId,
-        status: tx.status === 'Ready' ? '' : (tx.status || ''),
-        ynabId: tx.ynabId || ''
-      });
-    }
-
-    return {
-      generatedCount: generatedCount,
-      updates: updates
-    };
-  }
-
-  /**
-   * Prepares and uploads all transaction rows to YNAB.
+   * Prepares and uploads transaction rows with sheet-computed Import IDs to YNAB.
+   * Zero-amount rows and rows with a blank YNAB Import ID are marked as Skipped.
    *
    * @param {string} budgetId
    * @param {string} accountId
@@ -71,7 +17,7 @@ var Uploader = (function() {
    * @return {Object} {
    *   uploadedCount: number,
    *   duplicateCount: number,
-   *   updates: Array<{ rowNum, importId, status, ynabId }>
+   *   updates: Array<{ rowNum, status, ynabId }>
    * }
    */
   function uploadAllTransactions(budgetId, accountId, sheetTransactions) {
@@ -79,31 +25,37 @@ var Uploader = (function() {
       throw new Error('Budget ID and Account ID are required.');
     }
 
-    // Filter to rows with non-zero amounts
-    var candidates = sheetTransactions.filter(function(tx) {
-      return tx.milliunits !== 0;
-    });
-
-    if (candidates.length === 0) {
-      return {
-        uploadedCount: 0,
-        duplicateCount: 0,
-        updates: []
-      };
-    }
-
-    var occurrenceTracker = {};
+    var updates = [];
     var payloadItems = [];
-    var rowMapping = []; // Tracks index to sheet rowNum
+    var rowMapping = []; // Tracks payload index to sheet rowNum
+    var seenImportIds = {};
 
-    for (var i = 0; i < candidates.length; i++) {
-      var tx = candidates[i];
-      var occKey = tx.milliunits + ':' + tx.date;
-      occurrenceTracker[occKey] = (occurrenceTracker[occKey] || 0) + 1;
-      var occurrenceIndex = occurrenceTracker[occKey];
+    for (var i = 0; i < sheetTransactions.length; i++) {
+      var tx = sheetTransactions[i];
+      var importId = tx.importId ? String(tx.importId).trim() : '';
 
-      // Always regenerate deterministic importId to reflect any date/amount edits
-      var importId = generateImportId(tx.milliunits, tx.date, occurrenceIndex);
+      // Skip zero-amount rows and rows with a blank Import ID
+      if (tx.milliunits === 0 || !importId) {
+        updates.push({
+          rowNum: tx.rowNum,
+          status: 'Skipped',
+          ynabId: ''
+        });
+        continue;
+      }
+
+      if (FORMULA_ERROR_REGEX.test(importId)) {
+        throw new Error('Row ' + tx.rowNum + ' has a formula error in YNAB Import ID (' + importId + ').');
+      }
+
+      if (importId.length > MAX_IMPORT_ID_LENGTH) {
+        throw new Error('Row ' + tx.rowNum + ' has a YNAB Import ID exceeding YNAB\'s ' + MAX_IMPORT_ID_LENGTH + '-character limit (' + importId.length + ' chars).');
+      }
+
+      if (seenImportIds[importId]) {
+        throw new Error('Duplicate YNAB Import ID "' + importId + '" found on rows ' + seenImportIds[importId] + ' and ' + tx.rowNum + '.');
+      }
+      seenImportIds[importId] = tx.rowNum;
 
       payloadItems.push({
         account_id: accountId,
@@ -123,6 +75,14 @@ var Uploader = (function() {
       });
     }
 
+    if (payloadItems.length === 0) {
+      return {
+        uploadedCount: 0,
+        duplicateCount: 0,
+        updates: updates
+      };
+    }
+
     // Dispatch batch upload to YNAB
     var result = YnabClient.postTransactions(budgetId, payloadItems);
 
@@ -135,7 +95,6 @@ var Uploader = (function() {
       dupSet[duplicateImportIds[d]] = true;
     }
 
-    var updates = [];
     var createdIndex = 0;
     for (var r = 0; r < rowMapping.length; r++) {
       var mapItem = rowMapping[r];
@@ -144,7 +103,6 @@ var Uploader = (function() {
       if (isDuplicate) {
         updates.push({
           rowNum: mapItem.rowNum,
-          importId: mapItem.importId,
           status: 'Duplicate',
           ynabId: mapItem.existingYnabId || ''
         });
@@ -154,7 +112,6 @@ var Uploader = (function() {
         createdIndex++;
         updates.push({
           rowNum: mapItem.rowNum,
-          importId: mapItem.importId,
           status: 'Uploaded',
           ynabId: createdId
         });
@@ -169,8 +126,6 @@ var Uploader = (function() {
   }
 
   return {
-    generateImportId: generateImportId,
-    generateSheetImportIds: generateSheetImportIds,
     uploadAllTransactions: uploadAllTransactions
   };
 })();

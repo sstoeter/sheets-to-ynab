@@ -16,9 +16,7 @@
       --text-secondary: #5f6368;
       --border: #dadce0;
       --danger: #d93025;
-      --warning: #f29900;
       --shadow-sm: 0 1px 2px 0 rgba(60,64,67,0.1), 0 1px 3px 1px rgba(60,64,67,0.06);
-      --shadow-md: 0 4px 6px -1px rgba(0,0,0,0.1), 0 2px 4px -1px rgba(0,0,0,0.06);
       --radius: 8px;
     }
 
@@ -102,6 +100,12 @@
       background: #fce8e6;
       border: 1px solid #fad2cf;
       color: #c5221f;
+    }
+
+    .alert-info {
+      background: #e8f0fe;
+      border: 1px solid #d2e3fc;
+      color: #1967d2;
     }
 
     .card {
@@ -227,15 +231,9 @@
       color: #137333;
     }
 
-    .meta-tag {
-      display: inline-block;
-      padding: 4px 8px;
-      border-radius: 4px;
-      background: #f1f3f4;
-      font-size: 12px;
-      font-weight: 500;
-      color: var(--text);
-      word-break: break-all;
+    .card-divider {
+      border-top: 1px solid var(--border);
+      margin: 14px 0 12px;
     }
 
     .console {
@@ -340,6 +338,17 @@
           <span style="color:var(--text-secondary); font-size:11px;">Loading...</span>
         </div>
       </div>
+
+      <!-- Sync Action Section (shown when sheet is linked) -->
+      <div id="sync-section" class="hidden">
+        <div class="card-divider"></div>
+        <div id="sync-status-hint" style="font-size:12px; color:var(--text-secondary); margin-bottom:10px;">
+          Checking transactions in sheet...
+        </div>
+        <button id="btn-upload" class="btn btn-primary btn-upload-prominent" onclick="runUpload()">
+          Upload Transactions
+        </button>
+      </div>
     </div>
 
     <!-- Account Picker Form -->
@@ -360,21 +369,6 @@
         <button class="btn btn-primary" onclick="saveAccountLink()">Link to Sheet</button>
         <button class="btn btn-secondary" onclick="hideAccountPicker()">Cancel</button>
       </div>
-    </div>
-  </div>
-
-  <!-- State 3: Upload Action Card -->
-  <div id="card-sync" class="card hidden">
-    <div class="card-title">Sync Transactions</div>
-    <div id="sync-status-hint" style="font-size:12px; color:var(--text-secondary); margin-bottom:10px;">
-      Checking transactions in sheet...
-    </div>
-
-    <!-- Prominent Action Button -->
-    <div>
-      <button id="btn-upload" class="btn btn-primary btn-upload-prominent" onclick="runUpload()">
-        Upload Transactions
-      </button>
     </div>
   </div>
 
@@ -429,7 +423,6 @@
       var badge = document.getElementById('conn-badge');
       var cardToken = document.getElementById('card-token');
       var cardAccount = document.getElementById('card-account');
-      var cardSync = document.getElementById('card-sync');
       var btnLogout = document.getElementById('btn-logout');
 
       currentSheetName = state.activeSheetName;
@@ -448,18 +441,17 @@
         badge.textContent = 'Disconnected';
         cardToken.classList.remove('hidden');
         cardAccount.classList.add('hidden');
-        cardSync.classList.add('hidden');
         return;
       } else {
         badge.className = 'badge badge-online';
         badge.textContent = 'Connected';
         cardToken.classList.add('hidden');
         cardAccount.classList.remove('hidden');
-        cardSync.classList.remove('hidden');
       }
 
       // Render Account Association
       var btnUnlink = document.getElementById('btn-unlink-account');
+      var syncSection = document.getElementById('sync-section');
       var btnUpload = document.getElementById('btn-upload');
       var statusHint = document.getElementById('sync-status-hint');
 
@@ -469,14 +461,15 @@
         if (budgetEl) budgetEl.textContent = state.linkedAccount.budgetName || 'None';
         if (accountEl) accountEl.textContent = state.linkedAccount.accountName || 'None';
         if (btnUnlink) btnUnlink.classList.remove('hidden');
+        if (syncSection) syncSection.classList.remove('hidden');
         hideAccountPicker();
         loadLatestTransaction();
 
-        // Upload button is always active without count
+        // Upload button is always active when linked
         btnUpload.disabled = false;
         btnUpload.textContent = 'Upload Transactions';
 
-        var stats = state.stats || { total: 0, pending: 0, uploaded: 0 };
+        var stats = state.stats || { total: 0, pending: 0, uploaded: 0, duplicate: 0, skipped: 0 };
         if (stats.total === 0) {
           statusHint.textContent = 'No transactions found in this sheet.';
         } else if (stats.pending === 0) {
@@ -489,9 +482,7 @@
         var accountEl = document.getElementById('linked-account-name');
         if (budgetEl) budgetEl.textContent = 'None';
         if (accountEl) accountEl.textContent = 'None';
-        btnUpload.disabled = false;
-        btnUpload.textContent = 'Upload Transactions';
-        statusHint.textContent = 'Link this sheet to an account to start syncing.';
+        if (syncSection) syncSection.classList.add('hidden');
         if (btnUnlink) btnUnlink.classList.add('hidden');
         if (document.getElementById('account-picker').classList.contains('hidden')) {
           showAccountPicker();
@@ -565,7 +556,7 @@
       document.getElementById('btn-change-account').classList.remove('hidden');
       var btnUnlink = document.getElementById('btn-unlink-account');
       var accountText = document.getElementById('linked-account-name').textContent;
-      if (btnUnlink && accountText && accountText !== 'None' && !accountText.startsWith('⚠️')) {
+      if (btnUnlink && accountText && accountText !== 'None') {
         btnUnlink.classList.remove('hidden');
       } else if (btnUnlink) {
         btnUnlink.classList.add('hidden');
@@ -734,7 +725,7 @@
           if (res && res.changed) {
             log('Switched to sheet: ' + res.activeSheetName);
             renderState({
-              isAuthorized: true,
+              isAuthorized: res.isAuthorized,
               activeSheetName: res.activeSheetName,
               linkedAccount: res.linkedAccount,
               stats: res.stats

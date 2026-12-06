@@ -56,22 +56,10 @@ var AuthManager = (function() {
     PropertiesService.getScriptProperties().deleteProperty(TOKEN_KEY);
   }
 
-  /**
-   * Returns a masked representation of the active token (e.g. "••••••1234").
-   * @return {string}
-   */
-  function getMaskedToken() {
-    var token = getAccessToken();
-    if (!token) return 'None';
-    if (token.length <= 8) return '••••••••';
-    return '••••••••' + token.substring(token.length - 4);
-  }
-
   return {
     getAccessToken: getAccessToken,
     isAuthorized: isAuthorized,
     setAccessToken: setAccessToken,
-    disconnect: disconnect,
-    getMaskedToken: getMaskedToken
+    disconnect: disconnect
   };
 })();

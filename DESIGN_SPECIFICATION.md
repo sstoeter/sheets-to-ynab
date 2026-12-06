@@ -8,11 +8,10 @@ The solution enables users to:
 1. Maintain imported bank transactions in a Google Sheet populated directly or via formulas referencing raw bank exports.
 2. Link any individual sheet tab to a specific YNAB Budget and Account via an interactive sidebar.
 3. Authenticate with YNAB securely using **Personal Access Tokens (PAT)** persisted in private Google `UserProperties` (zero developer app registration, zero redirect URIs, zero session conflicts).
-4. Safely handle dynamic formula recalculations and CSV updates through idempotent regeneration of managed columns (`YNAB Import ID`, `YNAB Status`, `YNAB ID`).
+4. Safely handle dynamic formula recalculations and CSV updates while preserving formula-owned columns (including `YNAB Import ID`) and updating only managed status columns (`YNAB Status`, `YNAB ID`).
 5. Ensure timezone consistency between Google Sheets local timezone and Apps Script runtime to guarantee exact calendar day agreement.
-6. Generate official deterministic `import_id` values (`YNAB:[milliunits]:[YYYY-MM-DD]:[occurrence]`) to protect against duplicate uploads.
-7. Automatically resolve and write the existing YNAB transaction UUID into `YNAB ID` for rows recognized as duplicates by YNAB.
-8. Maintain a live visual anchor in the sidebar displaying the most recent YNAB transaction.
+6. Read and validate sheet-computed `import_id` values (`YNAB Import ID`, max 36 chars) to protect against duplicate uploads without duplicating ID generation logic in code.
+7. Maintain a live visual anchor and upload action in a unified sidebar card displaying the most recent YNAB transaction.
 
 ---
 
@@ -54,11 +53,11 @@ The project is architected as a container-bound **Google Sheets Apps Script**:
 |                             Container-Bound Sync Engine               v               |
 |   +-------------------------------------------------------------------------------+   |
 |   |  * Sheet Lifecycle Manager: Header detection, timezone formatting, managed    |   |
-|   |    column sizing (200px) and soft edit protections                            |   |
+|   |    column formatting (YNAB Status, YNAB ID) and soft edit protections       |   |
 |   |  * Metadata Manager: DeveloperMetadata per Sheet (Budget ID & Account ID)     |   |
 |   |  * Auth Manager: Bearer Personal Access Token stored in UserProperties        |   |
-|   |  * Batch Uploader: Milliunit math, deterministic import_id generation,        |   |
-|   |    and batch POST upload with duplicate detection                             |   |
+|   |  * Batch Uploader: Milliunit math, formula import_id validation, and          |   |
+|   |    batch POST upload with duplicate detection                                 |   |
 |   +-------------------------------------------------------------------------------+   |
 |                  |                                                    ^               |
 |          (HTML Service)                                       (YNAB REST API)         |
@@ -81,9 +80,7 @@ The project is architected as a container-bound **Google Sheets Apps Script**:
 2. **Private Storage**:
    - Stored in `PropertiesService.getUserProperties()`, ensuring complete isolation: each collaborator on a shared Google Sheet uses their own private credentials.
    - Fallback read from `ScriptProperties` if configured for automated single-user environments.
-3. **Token Masking**:
-   - The sidebar displays only the last 4 characters (`••••••••1234`).
-4. **Disconnect / Logout**:
+3. **Disconnect / Logout**:
    - Removes stored credentials from `UserProperties` and `ScriptProperties`.
 
 ### 3.2 Add-on OAuth Scopes
@@ -110,9 +107,9 @@ The active sheet requires the following table headers in row 1:
 | **Memo** | String | Text (Optional) | Direct / Formula | Bank memo or notes |
 | **Outflow** | Number | **Numeric only** (e.g. `43.00` or `0`) | Direct / Formula | Debit expense amount |
 | **Inflow** | Number | **Numeric only** (e.g. `1250.00` or `0`) | Direct / Formula | Credit deposit amount |
-| **YNAB Import ID** | String | **`YNAB:[milliunits]:[YYYY-MM-DD]:[occurrence]`** | Add-on (Managed) | Width: 200px, monospace 9pt |
+| **YNAB Import ID** | String | Formula-computed `import_id` (max 36 chars, e.g. `YNAB:[milliunits]:[YYYY-MM-DD]:[occurrence]`) | Direct / Formula | Read-only deduplication key; never modified or cleared by script |
 | **YNAB Status** | String | Managed (`Uploaded`, `Duplicate`, `Skipped`) | Add-on (Managed) | Synchronization status (blank until uploaded) |
-| **YNAB ID** | String | Managed (UUID) | Add-on (Managed) | YNAB UUID (filled on upload & duplicate) |
+| **YNAB ID** | String | Managed (UUID) | Add-on (Managed) | YNAB UUID (filled on upload; preserved on duplicate) |
 
 ### 4.2 Timezone-Safe Date Resolution
 - Google Sheets stores dates as timestamps at midnight in the spreadsheet's local timezone (e.g. `2026-10-11 00:00:00 CEST`).
@@ -154,27 +151,26 @@ YNAB calculates all monetary amounts as integers in **milliunits** ($1.00 = 1000
 
 ---
 
-## 7. Deterministic Import ID & Upload Pipeline
+## 7. Formula-Driven Import ID & Upload Pipeline
 
-### 7.1 Import ID Generation
-YNAB enforces import deduplication using the official `import_id` format:
-$$\text{YNAB:[milliunit\_amount]:[iso\_date]:[occurrence]}$$
-* Maximum length: 36 characters.
-* Tracks occurrences of identical `[milliunits]:[date]` within the sheet:
-  * First occurrence: `YNAB:-43000:2026-10-11:1`
-  * Second occurrence: `YNAB:-43000:2026-10-11:2`
-* Computed IDs are written to the `YNAB Import ID` column.
+### 7.1 Import ID Validation
+The `YNAB Import ID` column is computed by a Google Sheets formula (typically using YNAB's official format `YNAB:[milliunit_amount]:[iso_date]:[occurrence]`, max 36 characters). Before dispatching to YNAB, `Uploader.uploadAllTransactions` enforces:
+* **Zero-amount or blank `YNAB Import ID`**: row is marked `Skipped` and omitted from the upload payload.
+* **Formula errors** (e.g. `#VALUE!`, `#REF!`, `#N/A`, `#NAME?`, `#DIV/0!`, `#NUM!`, `#ERROR!`): upload aborts with a row-specific error.
+* **Length > 36 characters**: upload aborts with a row-specific error (YNAB API hard limit).
+* **Duplicate `import_id` within the same sheet batch**: upload aborts with both conflicting row numbers to prevent misaligned status/UUID writebacks.
 
 ### 7.2 Upload & Deduplication Pipeline
-1. **Always-Active Action**:
-   - The sidebar provides an always-active **Upload Transactions** button.
-   - When clicked, Import IDs are regenerated for all rows, and the entire transaction batch is dispatched to YNAB.
+1. **Single-Pass Read & Upload**:
+   - When **Upload Transactions** is clicked, transactions (including formula-computed `YNAB Import ID` values) are read once and dispatched to YNAB.
 2. **Batch POST Request**:
-   - Dispatches transactions in chunks of up to 250 items to:
+   - Dispatches eligible transactions in chunks of up to 250 items to:
      `POST /v1/budgets/{budget_id}/transactions`
 3. **Response Handling**:
    - **Created Rows** (`transaction_ids`): Marked as `Uploaded` with their newly assigned YNAB UUID.
    - **Duplicate Rows** (`duplicate_import_ids`): Marked as `Duplicate` (retaining any existing YNAB ID already on the sheet). No additional API calls are executed.
+   - **Skipped Rows** (zero-amount or blank `YNAB Import ID`): Marked as `Skipped`.
+   - Only `YNAB Status` and `YNAB ID` are written back; `YNAB Import ID` is never modified.
 
 ---
 
@@ -182,19 +178,15 @@ $$\text{YNAB:[milliunit\_amount]:[iso\_date]:[occurrence]}$$
 
 ### 8.1 Google Sheets Menu (`YNAB Sync`)
 - **Open Sidebar**: Launches the interactive sidebar.
-- **Upload Transactions**: Regenerates Import IDs and uploads all rows.
-- **Generate Import IDs**: Generates or refreshes Import IDs on the sheet without uploading.
-- **Reset Status Columns**: Clears managed columns (`YNAB Import ID`, `YNAB Status`, `YNAB ID`).
+- **Upload Transactions**: Validates formula-computed Import IDs and uploads all eligible rows.
+- **Reset Status Columns**: Clears managed status columns (`YNAB Status`, `YNAB ID`) while preserving `YNAB Import ID` formulas.
 - **Log Out from YNAB**: Disconnects authorization and clears stored PAT.
 
 ### 8.2 Interactive Sidebar
 - **Header**: Live connection badge (`Connected` / `Disconnected`) and Log Out button.
-- **Account Destination Card**:
-  - Displays Sheet name, YNAB Budget, and YNAB Account.
-  - Refresh button (`↻`), Change button, and Unlink button.
+- **Unified Account & Sync Card**:
+  - Displays Sheet name, YNAB Budget, and YNAB Account, with Refresh (`↻`), Change, and Unlink buttons (or the Budget/Account picker when unlinked).
   - **Most Recent YNAB Record**: Receipt card previewing the latest transaction in YNAB (Payee, Date, Memo, Amount pill).
-- **Sync Transactions Card**:
-  - Always-active prominent **`Upload Transactions`** button.
-  - Informative status line indicating total and pending transactions.
-- **Dismissible Alert Banners**: Provides feedback for successes, errors, and warnings.
+  - **Sync Action Section** (shown when linked): Informative status line indicating total/pending transactions and the prominent **`Upload Transactions`** button.
+- **Dismissible Alert Banners**: Provides feedback for successes, errors, and info notifications.
 - **Activity Log**: Collapsible technical log console.
