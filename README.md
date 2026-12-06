@@ -35,6 +35,22 @@ The target sheet requires the following headers in row 1 (order independent for 
 > [!NOTE]
 > If managed columns (`YNAB Status`, `YNAB ID`) are not present in row 1, the script creates and formats them automatically on upload or reset. `YNAB Import ID` is owned by your sheet formula and is never modified or cleared.
 
+### YNAB Import ID Formula
+
+Place the following formula in row 2 of the `YNAB Import ID` column (e.g. `F2`, assuming `Date` is in column `A`, `Outflow` in `D`, and `Inflow` in `E`). It spills down the entire column, computes deterministic `YNAB:[milliunits]:[YYYY-MM-DD]:[occurrence]` IDs, and leaves blank rows empty:
+
+```excel
+=LET(
+  dates, A2:A,
+  outflows, D2:D,
+  inflows, E2:E,
+  amounts, ARRAYFORMULA(IF(inflows="", 0, inflows) - IF(outflows="", 0, outflows)),
+  keys, ARRAYFORMULA(IF((dates="") + ((outflows="")*(inflows="")), "", "YNAB:" & ROUND(amounts*1000, 0) & ":" & TEXT(dates, "yyyy-mm-dd"))),
+  rows, ARRAYFORMULA(ROW(dates)),
+  MAP(keys, rows, LAMBDA(k, r, IF(k="", "", k & ":" & SUMPRODUCT((keys=k)*(rows<=r)))))
+)
+```
+
 ### Status Badge Legend
 
 - 🟢 **`Uploaded`**: Successfully posted to YNAB with its newly assigned YNAB UUID.

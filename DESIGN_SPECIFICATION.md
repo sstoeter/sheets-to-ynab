@@ -153,8 +153,22 @@ YNAB calculates all monetary amounts as integers in **milliunits** ($1.00 = 1000
 
 ## 7. Formula-Driven Import ID & Upload Pipeline
 
-### 7.1 Import ID Validation
-The `YNAB Import ID` column is computed by a Google Sheets formula (typically using YNAB's official format `YNAB:[milliunit_amount]:[iso_date]:[occurrence]`, max 36 characters). Before dispatching to YNAB, `Uploader.uploadAllTransactions` enforces:
+### 7.1 Import ID Formula & Validation
+The `YNAB Import ID` column is computed by a single spilling Google Sheets formula in row 2 (e.g. `F2`, assuming `Date` in `A`, `Outflow` in `D`, `Inflow` in `E`) using YNAB's official format `YNAB:[milliunit_amount]:[iso_date]:[occurrence]` (max 36 characters):
+
+```excel
+=LET(
+  dates, A2:A,
+  outflows, D2:D,
+  inflows, E2:E,
+  amounts, ARRAYFORMULA(IF(inflows="", 0, inflows) - IF(outflows="", 0, outflows)),
+  keys, ARRAYFORMULA(IF((dates="") + ((outflows="")*(inflows="")), "", "YNAB:" & ROUND(amounts*1000, 0) & ":" & TEXT(dates, "yyyy-mm-dd"))),
+  rows, ARRAYFORMULA(ROW(dates)),
+  MAP(keys, rows, LAMBDA(k, r, IF(k="", "", k & ":" & SUMPRODUCT((keys=k)*(rows<=r)))))
+)
+```
+
+Before dispatching to YNAB, `Uploader.uploadAllTransactions` enforces:
 * **Zero-amount or blank `YNAB Import ID`**: row is marked `Skipped` and omitted from the upload payload.
 * **Formula errors** (e.g. `#VALUE!`, `#REF!`, `#N/A`, `#NAME?`, `#DIV/0!`, `#NUM!`, `#ERROR!`): upload aborts with a row-specific error.
 * **Length > 36 characters**: upload aborts with a row-specific error (YNAB API hard limit).
